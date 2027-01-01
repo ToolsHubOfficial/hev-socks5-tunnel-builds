@@ -1,24 +1,38 @@
-# HevSocks5Tunnel Builds
+# hev-socks5-tunnel-builds
 
-GitHub Actions build and release automation for [heiher/hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel).
+Automated native builds of [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel), based on the structure of boringssl-builds.
 
-## Setup
+## Layout
 
-1. Create an empty GitHub repository and copy the contents of this folder into its root (including `.github`).
-2. Enable Actions in repository settings. Allow the workflow's `contents: write` permission for release creation (organization policies may restrict this).
-3. Open Actions → Build HevSocks5Tunnel → Run workflow. Leave tag empty for the latest upstream release, or enter an existing upstream tag.
-4. The scheduled run checks daily for a new upstream release. It skips builds if the corresponding `hev-<tag>` release already exists. Manual dispatch rebuilds and replaces matching assets.
+```
+.github/workflows/build.yml
+scripts/build.sh
+scripts/build.ps1
+scripts/package.py
+```
 
-## Outputs
+## Targets
 
-* Linux: static executables for the architectures listed in the upstream release's build workflow (matrix and toolchain release URL are read/used as specified in the workflow).
-* Windows: x64 MSYS executable, Wintun and MSYS runtime in a ZIP, following the upstream CI approach.
-* FreeBSD: x86_64 executable.
-* macOS: arm64 and x86_64 executables.
-* Apple: zipped HevSocks5Tunnel.xcframework, built using upstream build-apple.sh (iOS, iOS Simulator, macOS, tvOS, tvOS Simulator for 2.18.0).
-* Android: AAR with four ABI shared libraries and the upstream Java JNI binding, plus a separate sources JAR containing the Java source. Native C sources are not included in the sources JAR.
-* SHA256SUMS.txt for all release assets.
+- Windows: x64, x86, ARM64 (EXE, DLL, import library).
+- Linux: x64, ARM64 (executable and shared libraries).
+- FreeBSD: x64 (executable and shared libraries).
+- Android: four upstream ABIs, AAR and sources JAR.
+- Apple: upstream XCFramework containing iOS, iOS Simulator, macOS, tvOS and tvOS Simulator slices.
 
-## Notes
+Apple deployment targets and slices are determined by the upstream `build-apple.sh` at the selected tag. Android sources JAR contains the Java binding and native project sources under `native/src/` (not a complete standalone native build tree). The Android AAR contains the upstream Java binding and JNI libraries, with a keep rule.
 
-The Android packaging follows upstream's manual AAR layout and JNI contract; the AAR is not published to Maven. The minimum SDK is 29, matching upstream 2.18.0. Upstream dependencies are checked out recursively at the resolved commit. The workflow uses upstream's Linux matrix and the toolchain archive date 20260823 from upstream 2.18.0; if upstream changes its workflow, toolchain or build layout, update this project accordingly. This is a build scaffold; it has not been run on GitHub-hosted runners in this environment. Review upstream licenses and redistribution requirements for all bundled components.
+## Release
+
+Push to main, run **Actions → Build HevSocks5Tunnel**, or wait for the daily schedule. Manual runs accept an upstream tag; otherwise the latest upstream release is selected. Scheduled runs skip an existing release. Manual and push runs replace matching assets. Releases use `hev-socks5-tunnel-<tag>` and include SHA256SUMS.txt. Enable Actions write permissions for releases.
+
+## Local build
+
+Linux/macOS/FreeBSD: `bash scripts/build.sh linux-x64 <commit-sha> <tag>` (use `apple` for Apple, `freebsd-x64` for FreeBSD). Requires Git, GNU make, Python 3 and native compiler; Apple requires Xcode. Android: set ANDROID_NDK_HOME, install JDK (javac and jar), then use `android` as RID. Windows: use a Visual Studio developer PowerShell with matching target architecture, clang, llvm-ar, GNU make, POSIX sh and Python on PATH:
+
+```
+./scripts/build.ps1 -Rid win-x64 -UpstreamSha <commit-sha> -UpstreamVersion <tag>
+```
+
+## Validation
+
+This is a build automation project, not an upstream release. It has not been run on GitHub Actions here. Upstream build scripts and supported targets can change between tags. Check the workflow logs and test each artifact before consuming it. Windows needs Wintun at runtime; Linux/FreeBSD shared libraries may need loader paths configured. Review upstream and third-party licenses before redistribution.

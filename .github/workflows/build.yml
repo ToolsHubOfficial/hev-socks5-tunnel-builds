@@ -1,245 +1,162 @@
 name: Build HevSocks5Tunnel
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Upstream tag (empty = latest release)'
+        description: Upstream tag (empty = latest release)
         required: false
         type: string
   schedule:
-    - cron: '17 3 * * *'
+    - cron: '23 3 * * *'
 permissions:
   contents: write
 concurrency:
-  group: hev-release
+  group: hev-build-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   resolve:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.ref.outputs.tag }}
-      sha: ${{ steps.ref.outputs.sha }}
-      matrix: ${{ steps.matrix.outputs.matrix }}
-      exists: ${{ steps.ref.outputs.exists }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      build: ${{ steps.resolve.outputs.build }}
     steps:
-      - id: ref
+      - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
+          EVENT: ${{ github.event_name }}
+        shell: bash
         run: |
           set -euo pipefail
           tag="$INPUT_TAG"
-          if [ -z "$tag" ]; then tag=$(gh api repos/heiher/hev-socks5-tunnel/releases/latest --jq .tag_name); fi
-          [[ "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || exit 1
+          if [[ -z "$tag" ]]; then
+            tag=$(gh api repos/heiher/hev-socks5-tunnel/releases/latest --jq .tag_name)
+          fi
+          [[ "$tag" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "Invalid tag"; exit 1; }
           sha=$(gh api "repos/heiher/hev-socks5-tunnel/commits/$tag" --jq .sha)
+          build=true
+          if [[ "$EVENT" == schedule ]] && gh release view "hev-socks5-tunnel-$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then build=false; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          if gh release view "hev-$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo 'exists=true' >> "$GITHUB_OUTPUT"; else echo 'exists=false' >> "$GITHUB_OUTPUT"; fi
-      - uses: actions/checkout@v4
-        with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ steps.ref.outputs.sha }}
-      - id: matrix
-        run: |
-          sudo apt-get update && sudo apt-get install -y python3-yaml
-          python3 - <<'PY'
-          import yaml,json,os
-          with open('.github/workflows/build.yaml') as f: w=yaml.safe_load(f)
-          m=w['jobs']['linux']['strategy']['matrix']['include']
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('matrix='+json.dumps({'include':m},separators=(',',':'))+'\n')
-          PY
-  linux:
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+  unix:
     needs: resolve
-    if: needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    if: needs.resolve.outputs.build == 'true'
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+      matrix:
+        include:
+          - {os: ubuntu-latest, rid: linux-x64}
+          - {os: ubuntu-24.04-arm, rid: linux-arm64}
+          - {os: macos-latest, rid: apple}
+          - {os: ubuntu-latest, rid: android}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: recursive
-      - name: Build
-        env:
-          TOOL: ${{ matrix.tool }}
-          NAME: ${{ matrix.name }}
-        run: |
-          set -euo pipefail
-          sudo mkdir -p /opt/x-tools
-          wget -q "https://github.com/cross-tools/musl-cross/releases/download/20260823/$TOOL.tar.xz"
-          sudo tar xf "$TOOL.tar.xz" -C /opt/x-tools
-          make CROSS_PREFIX="/opt/x-tools/$TOOL/bin/$TOOL-" ENABLE_STATIC=1 -j"$(nproc)"
-          mkdir out
-          cp bin/hev-socks5-tunnel "out/hev-socks5-tunnel-linux-$NAME"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-${{ matrix.name }}
-          path: out/*
-          if-no-files-found: error
-  android:
-    needs: resolve
-    if: needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: recursive
+          python-version: '3.12'
       - uses: actions/setup-java@v4
+        if: matrix.rid == 'android'
         with:
           distribution: temurin
-          java-version: '21'
-      - name: Build AAR and sources
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        if: matrix.rid == 'android'
+      - name: Install NDK
+        if: matrix.rid == 'android'
         run: |
-          set -euo pipefail
-          wget -q https://dl.google.com/android/repository/android-ndk-r27d-linux.zip
-          unzip -q android-ndk-r27d-linux.zip
-          ln -s . jni
-          ./android-ndk-r27d/ndk-build APP_MODULES=hev-socks5-tunnel -j"$(nproc)"
-          mkdir -p aar/jni out classes
-          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
-            mkdir -p "aar/jni/$abi"
-            cp "libs/$abi/libhev-socks5-tunnel.so" "aar/jni/$abi/"
-          done
-          javac --release 8 -Xlint:-options -d classes android/hev/htproxy/TProxyService.java
-          jar cf aar/classes.jar -C classes .
-          printf '%s\n' '-keep class hev.htproxy.** { *; }' > aar/proguard.txt
-          cat > aar/AndroidManifest.xml <<'XML'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="hev.socks5.tunnel"><uses-sdk android:minSdkVersion="29"/></manifest>
-          XML
-          (cd aar && zip -qr ../out/hev-socks5-tunnel.aar .)
-          jar cf out/hev-socks5-tunnel-sources.jar -C android .
+          sdkmanager "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          RID: ${{ matrix.rid }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: bash scripts/build.sh "$RID" "$SHA" "$TAG"
       - uses: actions/upload-artifact@v4
         with:
-          name: android
-          path: out/*
-          if-no-files-found: error
-  apple:
-    needs: resolve
-    if: needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: recursive
-      - name: Build XCFramework
-        run: |
-          set -euo pipefail
-          bash build-apple.sh
-          mkdir out
-          ditto -c -k --sequesterRsrc --keepParent HevSocks5Tunnel.xcframework out/HevSocks5Tunnel.xcframework.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apple
-          path: out/*
-          if-no-files-found: error
-  macos:
-    needs: resolve
-    if: needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    strategy:
-      matrix:
-        arch: [arm64, x86_64]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: recursive
-      - env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          flags="-arch $ARCH -mmacosx-version-min=11.0"
-          make CC=clang CFLAGS="$flags" LFLAGS="$flags" -j"$(sysctl -n hw.logicalcpu)"
-          mkdir out
-          cp bin/hev-socks5-tunnel "out/hev-socks5-tunnel-darwin-$ARCH"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-${{ matrix.arch }}
-          path: out/*
-          if-no-files-found: error
-  freebsd:
-    needs: resolve
-    if: needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: recursive
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          usesh: true
-          prepare: pkg install -y gmake gcc
-          run: |
-            gmake
-            mkdir out
-            cp bin/hev-socks5-tunnel out/hev-socks5-tunnel-freebsd-x86_64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: freebsd
-          path: out/*
+          name: hev-${{ matrix.rid }}
+          path: dist/*
           if-no-files-found: error
   windows:
     needs: resolve
-    if: needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {rid: win-x64, arch: x64}
+          - {rid: win-x86, arch: x86}
+          - {rid: win-arm64, arch: arm64}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
         with:
-          repository: heiher/hev-socks5-tunnel
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: recursive
-      - uses: msys2/setup-msys2@v2
+          arch: ${{ matrix.arch }}
+      - uses: actions/setup-python@v5
         with:
-          msystem: MSYS
-          update: true
-          install: gcc git make zip wget
-      - shell: msys2 {0}
-        run: |
-          set -euo pipefail
-          export MSYS=winsymlinks:native
-          make -j"$(nproc)"
-          mkdir -p out package
-          cp bin/hev-socks5-tunnel.exe package/
-          cp third-part/wintun/bin/wintun.dll package/
-          cp /usr/bin/msys-2.0.dll package/
-          (cd package && zip -qr ../out/hev-socks5-tunnel-win64.zip .)
+          python-version: '3.12'
+      - name: Build
+        shell: pwsh
+        env:
+          RID: ${{ matrix.rid }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: ./scripts/build.ps1 -Rid $env:RID -UpstreamSha $env:SHA -UpstreamVersion $env:TAG
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
-          path: out/*
+          name: hev-${{ matrix.rid }}
+          path: dist/*
+          if-no-files-found: error
+  freebsd:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y git python3 gmake bash
+          run: |
+            export PATH="/usr/local/bin:$PATH"
+            mkdir -p "$HOME/bin"
+            ln -sf /usr/local/bin/gmake "$HOME/bin/make"
+            export PATH="$HOME/bin:$PATH"
+            bash scripts/build.sh freebsd-x64 "${{ needs.resolve.outputs.sha }}" "${{ needs.resolve.outputs.tag }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hev-freebsd-x64
+          path: dist/*
           if-no-files-found: error
   release:
-    needs: [resolve, linux, android, apple, macos, freebsd, windows]
+    needs: [resolve, unix, windows, freebsd]
+    if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: out
+          pattern: hev-*
           merge-multiple: true
+          path: dist
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve.outputs.tag }}
           SHA: ${{ needs.resolve.outputs.sha }}
+        shell: bash
         run: |
           set -euo pipefail
-          cd out
+          cd dist
           sha256sum * > SHA256SUMS.txt
-          cd ..
-          printf 'Upstream: https://github.com/heiher/hev-socks5-tunnel/tree/%s\n\nCommit: `%s`\n' "$SHA" "$SHA" > notes.md
-          if gh release view "hev-$TAG" >/dev/null 2>&1; then
-            gh release upload "hev-$TAG" out/* --clobber
+          release="hev-socks5-tunnel-$TAG"
+          if gh release view "$release" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$release" * --clobber -R "$GITHUB_REPOSITORY"
           else
-            gh release create "hev-$TAG" out/* --target "$GITHUB_SHA" --title "HevSocks5Tunnel $TAG" --notes-file notes.md
+            gh release create "$release" * -R "$GITHUB_REPOSITORY" --title "$release" --notes "Upstream tag: $TAG; commit: $SHA"
           fi
