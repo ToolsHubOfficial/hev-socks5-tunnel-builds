@@ -66,6 +66,8 @@ jobs:
           java-version: '17'
       - uses: android-actions/setup-android@v3
         if: matrix.rid == 'android'
+        with:
+            packages: 'platform-tools'
       - name: Install NDK
         if: matrix.rid == 'android'
         run: |
@@ -122,7 +124,7 @@ jobs:
       - uses: vmactions/freebsd-vm@v1
         with:
           usesh: true
-          prepare: pkg install -y git python3 gmake bash
+          prepare: pkg install -y git python3 gmake bash gcc
           run: |
             export PATH="/usr/local/bin:$PATH"
             mkdir -p "$HOME/bin"
